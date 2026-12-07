@@ -236,8 +236,11 @@ delete all channels that are associated with this channelname
 """
 function delete_channels(channelname::Union{Symbol, AbstractString})
   r = Regex("/?$channelname", "i")
+  # channels() returns a snapshot vector, so deleting while looping is safe;
+  # delete_channel! takes Router._channels_lock, which a bare delete! on the
+  # LittleDict does not (it can tear keys/vals against a concurrent push!)
   for c in Genie.Router.channels()
-    startswith(String(c.name), r) && delete!(Genie.Router._channels, c.name)
+    startswith(String(c.name), r) && Genie.Router.delete_channel!(c.name)
   end
 end
 
