@@ -176,3 +176,19 @@ end
     remove_css(my_css, byname = true)
     @test findfirst(==(my_css), Stipple.Layout.THEMES[]) === nothing
 end
+@testitem "Core theme setting of init applies to page" setup=[StippleTestSetup] begin
+    @vars NoCoreThemeApp begin
+        i = 1
+    end
+    @vars CoreThemeApp begin
+        i = 1
+    end
+
+    model = init(NoCoreThemeApp; core_theme = false)
+    @test !contains(string(page(model, "")), "stipplecore.css")
+    @test contains(string(page(model, ""; core_theme = true)), "stipplecore.css")
+
+    model2 = init(CoreThemeApp)
+    @test contains(string(page(model2, "")), "stipplecore.css")
+    @test !contains(string(page(model2, ""; core_theme = false)), "stipplecore.css")
+end
