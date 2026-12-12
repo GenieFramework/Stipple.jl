@@ -77,3 +77,24 @@ end
 
     @test Stipple.stipple_parse(Any, nothing) === nothing
 end
+
+@testitem "Inf and NaN" setup=[StippleTestSetup] begin
+    @vars InfNaNApp begin
+        x = Inf
+        y = -Inf
+        z = NaN
+        f = 1.5
+        v = [1.0, Inf, NaN, -Inf]
+    end
+
+    # initial data is JS source, so non-finite values are written as JS literals
+    data = json(render(InfNaNApp())[:data])
+    @test contains(data, "\"x\":Infinity,\"y\":-Infinity,\"z\":NaN,\"f\":1.5,\"v\":[1.0,Infinity,NaN,-Infinity]")
+
+    # updates are JSON, so they use placeholders that the frontend reviver and the parser translate
+    @test json([Inf, -Inf, NaN, 1.5]) == "[\"__inf__\",\"__neginf__\",\"__nan__\",1.5]"
+    model = init(InfNaNApp)
+    @test Stipple.convertvalue(model.x, "__neginf__") == -Inf
+    @test isnan(Stipple.convertvalue(model.f, "__nan__"))
+    @test isequal(Stipple.convertvalue(model.v, Stipple.JSONParser.parse("[\"__nan__\",2.0,\"__inf__\"]")), [NaN, 2.0, Inf])
+end

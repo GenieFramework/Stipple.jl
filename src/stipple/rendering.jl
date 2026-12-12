@@ -294,7 +294,8 @@ function Stipple.render(app::M; component_mode::Bool = false)::Dict{Symbol,Any} 
   for (k, v) in client_data(app)
     data_dict[Symbol(k)] = v
   end
-  data = json(data_dict)
+  # `data` is JS source rather than JSON, so non-finite numbers can be written as JS literals
+  data = json(data_dict; nan = "NaN", inf = "Infinity", ninf = "-Infinity")
 
   vue = opts()
   component_mode || push!(vue, :mixins => JSONText.(MIXINS[]))
