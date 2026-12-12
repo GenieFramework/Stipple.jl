@@ -15,6 +15,11 @@ export theme, googlefonts_css, stipplecore_css, genie_footer
 import Base.RefValue
 
 const THEMES = RefValue(Function[])
+const CORE_THEMES = Dict{Type{<:ReactiveModel}, Bool}()
+
+uses_core_theme(::Type{M}) where M<:ReactiveModel = get(CORE_THEMES, Stipple.get_abstract_type(M), true)
+uses_core_theme(::M) where M<:ReactiveModel = uses_core_theme(M)
+uses_core_theme(models::Vector) = all(uses_core_theme, models)
 
 const FLEXGRID_KWARGS = [:col, :xs, :sm, :md, :lg, :xl, :gutter, :xgutter, :ygutter]
 
@@ -125,7 +130,7 @@ function page(model::Union{M, Vector{M}}, args...;
               partial::Bool = false, title::String = "", class::String = "container", style::String = "",
               channel::String = Genie.config.webchannels_default_route, head_content::Union{AbstractString, Vector{<:AbstractString}} = "",
               prepend::Union{S,Vector} = "", append::Union{T,Vector} = [],
-              core_theme::Bool = true,
+              core_theme::Bool = uses_core_theme(model),
               sess_token::Bool = true,
               v__cloak::Bool = true,
               include_themes::Bool = true,

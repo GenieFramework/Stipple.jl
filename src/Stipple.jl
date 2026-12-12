@@ -622,6 +622,7 @@ function init(t::Type{M};
   webtransport!(transport)
   AM = get_abstract_type(M)
   CM = get_concrete_type(M)
+  haskey(DEPS, AM) || (Layout.CORE_THEMES[AM] = core_theme)
   model = CM |> Base.invokelatest
 
   transport == Genie.WebChannels || (Genie.config.websockets_server = false)
@@ -1136,6 +1137,7 @@ function clear_deps!(M::Type{<:ReactiveModel})
   for k in filter(k -> k isa Symbol && startswith("$k", model_prefix), keys(Stipple.DEPS))
     delete!(DEPS, k)
   end
+  delete!(Layout.CORE_THEMES, AM)
 end
 
 @specialize
