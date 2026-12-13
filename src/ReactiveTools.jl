@@ -844,6 +844,7 @@ macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), 
   i_start = 1
   handlercode = []
   initcode = []
+  eventcode = []
 
   for (i, ex) in enumerate(expr.args)
     if ex isa Expr
@@ -856,6 +857,8 @@ macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), 
           insert!(ex.args, pos, :__storage__)
         end
         push!(handlercode, expr.args[i_start:i]...)
+      elseif is_event_for(ex, typename)
+        push!(eventcode, expr.args[i_start:i]...)
       else
         push!(initcode, ex)
       end
@@ -872,6 +875,13 @@ macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), 
   # propagate the source location to the @app macro, so that the correct file and line number is shown in error messages
   initcode_final.args[2] isa LineNumberNode && (initcode_final.args[2] = __source__)
   
+  known_vars = get_known_vars(storage)
+  eventcode_final = map(eventcode) do ex
+    ex isa Expr || return ex
+    args = filter(x -> !isa(x, LineNumberNode), ex.args[2:end])
+    event_expr(typename, args[end-1], args[end], known_vars...)
+  end
+
   handlercode_final = []
   varnames = setdiff(collect(keys(storage)), Stipple.INTERNALFIELDS)
   d = LittleDict(varnames .=> varnames)
@@ -895,6 +905,7 @@ macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), 
 
   expr = quote
     $(initcode_final)
+    $(eventcode_final...)
     # no longer adequate, because the events are no longer defined in the model
     # Stipple.ReactiveTools.delete_events($typename)
 
@@ -1026,6 +1037,7 @@ function get_known_vars(storage::LittleDict)
   non_reactive_vars = Symbol[]
   for (k, v) in storage
     k in Stipple.INTERNALFIELDS && continue
+    v isa Symbol || v isa Expr && v.head == :(=) || continue
     is_reactive = v isa Symbol ? true : startswith(string(Stipple.split_expr(v)[2]), r"(Stipple\.)?R(eactive)?($|{)")
     push!(is_reactive ? reactive_vars : non_reactive_vars, k)
   end
@@ -1545,7 +1557,18 @@ macro cache(M, maxage)
 end
 
 macro event(M, eventname, expr)
-  known_reactive_vars, known_non_reactive_vars = get_known_vars(@eval(__module__, $M))
+  event_expr(M, eventname, expr, get_known_vars(@eval(__module__, $M))...) |> esc
+end
+
+# `@event` inside `@app` is expanded together with the app, because the model type
+# it refers to does not exist before the app has been defined.
+function is_event_for(ex, typename)
+  ex.head == :macrocall && ex.args[1] == Symbol("@event") || return false
+  args = filter(x -> !isa(x, LineNumberNode), ex.args[2:end])
+  length(args) == 2 || length(args) == 3 && args[1] == typename
+end
+
+function event_expr(M, eventname, expr, known_reactive_vars, known_non_reactive_vars)
   known_vars = vcat(known_reactive_vars, known_non_reactive_vars)
   
   expr, _ = mask(expr, known_vars)
@@ -1559,7 +1582,7 @@ macro event(M, eventname, expr)
     function Base.notify(__model__::$M, ::Val{$T}, @nospecialize(event))
         $expr
     end
-  end |> esc
+  end
 end
 
 """
