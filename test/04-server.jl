@@ -160,6 +160,74 @@ end
     end
 end
 
+@testitem "Values that cannot be converted are logged and ignored" tags=[:server] setup=[StippleTestSetup] begin
+    using Test: TestLogger
+    using Genie.HTTPUtils.HTTP
+    using Logging
+
+    @eval begin
+        @app ConvertApp begin
+            @in name = "old"
+            @in number = 1
+            @in working = 0
+            @out result = ""
+
+            @onchange working begin
+                result = "$name $number $working"
+            end
+        end
+    end
+
+    @eval @page("/", "CONVERT UI", model = ConvertApp)
+
+    port = unique_test_port()
+    logger = TestLogger(min_level = Logging.Error)
+    previous_logger = global_logger(logger)
+    received = String[]
+
+    try
+        up(; port, ws_port = port)
+        channel = get_channel(string_get("http://localhost:$port/"))
+
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/") do ws
+            @async try
+                for msg in ws
+                    push!(received, String(msg))
+                end
+            catch
+            end
+
+            watcher(field, value) = HTTP.WebSockets.send(ws, """{"channel":"$channel","message":"watchers","payload":{"payload":{"field":"$field","newval":$value,"oldval":null}}}""")
+
+            HTTP.WebSockets.send(ws, """{"channel":"$channel","message":"subscribe"}""")
+            watcher("isready", true)
+            watcher("name", """{"a":1}""")
+            watcher("number", "\"abc\"")
+            watcher("working", 7)
+
+            timedwait(() -> any(contains("\"key\":\"result\""), received), 10)
+            close(ws)
+        end
+    finally
+        global_logger(previous_logger)
+        try
+            down()
+        catch
+        end
+    end
+
+    errors = filter(r -> r.level == Logging.Error && haskey(r.kwargs, :exception), logger.logs)
+    logged(msg, text) = any(errors) do r
+        ex, bt = r.kwargs[:exception]
+        m = string(r.message)
+        contains(m, msg) && contains(m, "ConvertApp") && contains(sprint(showerror, ex), text) && !isempty(bt)
+    end
+
+    @test logged("for field `name`", "MethodError")
+    @test logged("value of type String for field `number`", "invalid base 10 digit")
+    @test any(contains("\"key\":\"result\",\"value\":\"old 1 7\""), received)
+end
+
 @testitem "Page with ParsedHTMLStrings" tags=[:server] setup=[StippleTestSetup] begin
     using Genie.HTTPUtils.HTTP
 
