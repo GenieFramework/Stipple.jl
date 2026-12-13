@@ -232,7 +232,7 @@ function vue_integration(::Type{M};
       counter$vue_app_name++
 
       if ( window.autorun === undefined || window.autorun === true ) {
-        app = initStipple$vue_app_name(appName, rootSelector, channel);
+        const app = initStipple$vue_app_name(appName, rootSelector, channel);
         initWatchers$vue_app_name(app);
 
         app.WebChannel.subscriptionHandlers.push(function(event) {

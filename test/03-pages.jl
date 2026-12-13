@@ -22,3 +22,9 @@ end
     @test channel1a != channel1b != channel2a != channel2b
 end
 
+@testitem "Each app created on a page keeps its own instance" setup=[StippleTestSetup] begin
+    js = Stipple.Elements.vue_integration(App1.MyApp; vue_app_name = "MyApp")
+
+    # the subscription handler must close over this call's app, not a shared global
+    @test occursin("const app = initStippleMyApp(", js)
+end
