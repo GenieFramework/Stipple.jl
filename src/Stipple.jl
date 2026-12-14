@@ -794,7 +794,10 @@ function init(t::Type{M};
     end
   end
 
-  haskey(DEPS, AM) || (DEPS[AM] = stipple_deps(AM, vue_app_name, debounce, throttle, core_theme, endpoint, transport))
+  if !haskey(DEPS, AM)
+    VUE_APP_NAMES[AM] = vue_app_name
+    DEPS[AM] = stipple_deps(AM, vue_app_name, debounce, throttle, core_theme, endpoint, transport)
+  end
 
   headless ? model : setup(model, channel)
 end
@@ -1004,6 +1007,16 @@ include("stipple/jsintegration.jl")
 
 import OrderedCollections
 const DEPS = OrderedCollections.LittleDict{Union{Any,AbstractString}, Function}()
+const VUE_APP_NAMES = Dict{Type{<:ReactiveModel}, String}()
+
+"""
+    vue_app_root(::Type{<:ReactiveModel}) :: String
+
+Returns the name of the Vue app of a model, as set by `init(...; vue_app_name)`, which is also the id
+of the page element the app is mounted on. Defaults to [`vm`](@ref).
+"""
+vue_app_root(::Type{M}) where M<:ReactiveModel = get(VUE_APP_NAMES, get_abstract_type(M), vm(M))
+vue_app_root(::M) where M<:ReactiveModel = vue_app_root(M)
 
 
 const THEMES_FOLDER = "themes"
@@ -1087,7 +1100,7 @@ Outputs the HTML code necessary for injecting the dependencies in the page (the 
 function deps(m::M) :: Vector{String} where {M<:ReactiveModel}
   channel = getchannel(m)
   output = [
-    initscript(vm(m), channel),
+    initscript(vue_app_root(m), channel),
     (is_channels_webtransport() ? Genie.Assets.channels_script_tag(channel) : Genie.Assets.webthreads_script_tag(channel)),
     Genie.Renderer.Html.script(src = Genie.Assets.asset_path(assets_config, :js, file="underscore-min")),
     Genie.Renderer.Html.script(src = Genie.Assets.asset_path(assets_config, :js, file=(Genie.Configuration.isprod() ? "vue.global.prod" : "vue.global"))),
@@ -1131,6 +1144,7 @@ Removes `App`'s registered dependencies (as added via `@deps`/`deps!`), so the n
 function clear_deps!(M::Type{<:ReactiveModel})
   AM = get_abstract_type(M)
   delete!(DEPS, AM)
+  delete!(VUE_APP_NAMES, AM)
   model_prefix = "_$(vm(AM))_"
   # we need to filter, because delete! in a loop over keys of a LittleDict is dangerous
   for k in filter(k -> k isa Symbol && startswith("$k", model_prefix), keys(Stipple.DEPS))

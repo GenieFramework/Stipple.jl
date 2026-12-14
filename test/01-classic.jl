@@ -48,3 +48,21 @@ end
     model = TestApp |> init |> handlers
     @test propertynames(model) == tuple(Stipple.INTERNALFIELDS..., Stipple.AUTOFIELDS..., :i, :s, :j, :t, :mixin_j, :mixin_t, :pre_j_post, :pre_t_post)
 end
+
+@testitem "Classic API with custom vue_app_name" setup=[StippleTestSetup] begin
+    @vars CustomNameApp begin
+        greeting = "Hello"
+    end
+
+    model = init(CustomNameApp; vue_app_name = "customapp")
+    model2 = init(CustomNameApp; vue_app_name = "customapp")
+
+    html = string(page(model, "{{greeting}}"))
+    @test contains(html, "<div id=\"customapp\"")
+    @test contains(html, "window.createcustomapp(")
+    @test contains(html, "/customapp.js")
+    @test !contains(html, Stipple.Elements.root(CustomNameApp))
+
+    html2 = string(page([model, model2], ["{{greeting}}", "{{greeting}}"]))
+    @test contains(html2, "<div id=\"customapp-2\"")
+end
