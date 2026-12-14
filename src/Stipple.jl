@@ -752,6 +752,7 @@ function init(t::Type{M};
           model.isconnected[] = true
         end
       catch ex
+        @error "Error in handler for field `$field` of $AM" exception = (ex, catch_backtrace())
         # send the error to the frontend
         if Genie.Configuration.isdev()
           return ex
@@ -786,7 +787,12 @@ function init(t::Type{M};
         client = transport == Genie.WebChannels ? Genie.WebChannels.id(Genie.Requests.wsclient()) : Genie.Requests.wtclient()
         push!(event_info, "_client" => client)
       end
-      notify(model, Val(handler), event_info)
+      try
+        notify(model, Val(handler), event_info)
+      catch ex
+        @error "Error in event handler `$handler` of $AM" exception = (ex, catch_backtrace())
+        return Genie.Configuration.isdev() ? ex : "An error has occured -- please check the logs"
+      end
 
       LAST_ACTIVITY[Symbol(channel)] = now()
 

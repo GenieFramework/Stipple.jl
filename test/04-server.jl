@@ -239,3 +239,79 @@ end
         end
     end
 end
+
+@testitem "Errors in handlers are logged with a stacktrace" tags=[:server] setup=[StippleTestSetup] begin
+    using Test: TestLogger
+    using Genie.HTTPUtils.HTTP
+    using Logging
+
+    @eval begin
+        @app ErrorApp begin
+            @in failing = 0
+            @in working = 0
+            @out result = 0
+
+            @onchange failing begin
+                error("failure in onchange")
+            end
+
+            @onchange working begin
+                result = 10working
+            end
+        end
+    end
+
+    @eval begin
+        @event ErrorApp :failing_event begin
+            error("failure in event")
+        end
+
+        @page("/", "ERROR UI", model = ErrorApp)
+    end
+
+    port = unique_test_port()
+    logger = TestLogger(min_level = Logging.Error)
+    previous_logger = global_logger(logger)
+    received = String[]
+
+    try
+        up(; port, ws_port = port)
+        channel = get_channel(string_get("http://localhost:$port/"))
+
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/") do ws
+            @async try
+                for msg in ws
+                    push!(received, String(msg))
+                end
+            catch
+            end
+
+            watcher(field, value) = HTTP.WebSockets.send(ws, """{"channel":"$channel","message":"watchers","payload":{"payload":{"field":"$field","newval":$value,"oldval":null}}}""")
+
+            HTTP.WebSockets.send(ws, """{"channel":"$channel","message":"subscribe"}""")
+            watcher("isready", true)
+            watcher("failing", 1)
+            HTTP.WebSockets.send(ws, """{"channel":"$channel","message":"events","payload":{"event":{"name":"failing_event","event":{}}}}""")
+            watcher("working", 7)
+
+            timedwait(() -> any(contains("\"key\":\"result\",\"value\":70"), received), 10)
+            close(ws)
+        end
+    finally
+        global_logger(previous_logger)
+        try
+            down()
+        catch
+        end
+    end
+
+    errors = filter(r -> r.level == Logging.Error && haskey(r.kwargs, :exception), logger.logs)
+    logged(msg, text) = any(errors) do r
+        ex, bt = r.kwargs[:exception]
+        contains(string(r.message), msg) && contains(sprint(showerror, ex), text) && !isempty(bt)
+    end
+
+    @test logged("field `failing`", "failure in onchange")
+    @test logged("event handler `failing_event`", "failure in event")
+    @test any(contains("\"key\":\"result\",\"value\":70"), received)
+end
