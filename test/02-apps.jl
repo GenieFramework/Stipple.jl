@@ -195,6 +195,52 @@ end
     @test model.s3[] == "20"
 end
 
+@testitem "Events defined inside @app" setup=[StippleTestSetup] begin
+    @eval @app begin
+        @in i4 = 1
+        @out s4 = ""
+
+        @event :implicit_event begin
+            s4 = "$(event["x"]) $i4"
+        end
+    end
+
+    @eval model = @init
+    notify(model, Val(:implicit_event), Dict("x" => 42))
+    @test model.s4[] == "42 1"
+
+    @eval @app EventApp begin
+        @in i = 2
+        @out s = ""
+        calls = 0, NON_REACTIVE
+        @mixin TestMixin
+
+        @onchange i begin
+            s = "changed"
+        end
+
+        @event :two_args begin
+            calls += 1
+            s = "$(event["x"]) $i $j"
+        end
+
+        @event EventApp :three_args begin
+            s = "three args"
+        end
+    end
+
+    model = @init EventApp
+    notify(model, Val(:two_args), Dict("x" => 7))
+    @test model.s[] == "7 2 101"
+    @test model.calls == 1
+
+    notify(model, Val(:three_args), Dict())
+    @test model.s[] == "three args"
+
+    model.i[] = 3
+    @test model.s[] == "changed"
+end
+
 @testitem "Reactive API with mixins and handlers" setup=[StippleTestSetup] begin
     @eval @app VueCopyButton begin
         @out copied = false
