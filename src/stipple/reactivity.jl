@@ -830,12 +830,21 @@ function Base.notify(@nospecialize(observable::AbstractObservable), priority::Un
   return false
 end
 
+struct SyncListener{O<:AbstractObservable} <: Function
+  target::O
+  priority::Int
+end
+
+function (listener::SyncListener)(value)
+  listener.target.val = value
+  notify(listener.target, !=(listener.priority))
+end
+
 function get_synced_observers(o::AbstractObservable)
   oo = AbstractObservable[]
   for cb in getindex.(Observables.listeners(o), 2)
-      p = propertynames(cb)
-      (length(p) == 2 && p[1] == :priority && p[2] ∈ (:o1, :o2)) || continue
-      push!(oo, getfield(cb, p[2]))
+      cb isa SyncListener || continue
+      push!(oo, cb.target)
   end
   unique!(oo)
 end
@@ -843,8 +852,7 @@ end
 function get_syncing_listeners(o::AbstractObservable)
   cbs = Function[]
   for cb in getindex.(Observables.listeners(o), 2)
-      p = propertynames(cb)
-      (length(p) == 2 && p[1] == :priority && p[2] ∈ (:o1, :o2)) || continue
+      cb isa SyncListener || continue
       push!(cbs, cb)
   end
   return cbs
@@ -1007,18 +1015,10 @@ function synchronize!(o1::AbstractObservable, o2::AbstractObservable; priority::
     return ObserverFunction[]
   end
 
-  function update_o1(x)
-    o1.val = x
-    notify(o1, !=(priority))
-  end
-  function update_o2(x)
-    o2.val = x
-    notify(o2, !=(priority))
-  end
   if bidirectional
-    ObserverFunction[on(update_o1, o2; update, priority), on(update_o2, o1; priority)]
+    ObserverFunction[on(SyncListener(o1, priority), o2; update, priority), on(SyncListener(o2, priority), o1; priority)]
   else
-    ObserverFunction[on(update_o1, o2; update, priority)]
+    ObserverFunction[on(SyncListener(o1, priority), o2; update, priority)]
   end
 end
 
@@ -1071,12 +1071,11 @@ function unsynchronize!(o::AbstractObservable, o_sync::Union{AbstractObservable,
   for (o1, o2) in zip(oo1, oo2)
     cbs1 = get_syncing_listeners(o1)
     for cb in cbs1
-      fieldname = propertynames(cb)[2]
-      o_source = getfield(cb, fieldname)
+      o_source = cb.target
       o2 === nothing || o_source === o2 || continue
       # remove back syncs if o2 === nothing  
       if o2 === nothing
-        cbs2 = filter!(o -> getfield(o, propertynames(o)[2]) === o1, get_syncing_listeners(o_source))
+        cbs2 = filter!(cb -> cb.target === o1, get_syncing_listeners(o_source))
         off.(RefValue(o_source), cbs2)
       end
       off(o1, cb)

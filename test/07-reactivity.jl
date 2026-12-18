@@ -88,6 +88,29 @@ end
 
     unsynchronize!(o1, o)
     @test length(o.listeners) == 0
+
+    source = Observable(0)
+    target = Observable(0)
+    other = Observable(0)
+    unrelated = let o1 = other, priority = 10
+        value -> (o1[] = value + priority)
+    end
+    on(unrelated, source)
+    synchronize!(target, source; update = false)
+    unsynchronize!(source, target)
+    source[] = 7
+    @test target[] == 0
+    @test other[] == 17
+
+    handles = synchronize!(target, source; priority = 11)
+    @test target[] == 7
+    source[] = 8
+    @test target[] == 8
+    @test other[] == 18
+    off.(handles)
+    source[] = 9
+    @test target[] == 8
+    @test other[] == 19
 end
 
 
