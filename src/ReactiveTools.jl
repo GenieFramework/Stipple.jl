@@ -891,7 +891,7 @@ macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), 
   # propagate the source location to the @app macro, so that the correct file and line number is shown in error messages
   length(initcode_final.args) > 1 && initcode_final.args[2] isa LineNumberNode && (initcode_final.args[2] = __source__)
   
-  known_vars = get_known_vars(storage)
+  known_vars = existing_type ? get_known_vars(@eval(__module__, $typename)) : get_known_vars(storage)
   eventcode_final = map(eventcode) do ex
     ex isa Expr || return ex
     args = filter(x -> !isa(x, LineNumberNode), ex.args[2:end])

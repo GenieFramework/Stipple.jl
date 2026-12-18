@@ -89,6 +89,13 @@ end
         @onbutton button begin
             output = input + offset
         end
+        @event :update_offset begin
+            offset += event[:delta]
+            output = input + offset
+        end
+        @event SeparateHandlersApp :double_offset begin
+            output = 2 * offset
+        end
     end
 
     @eval model = @init SeparateHandlersApp
@@ -96,21 +103,44 @@ end
     @test model.output[] == 12
     model.button[] = true
     @test model.output[] == 8
+    notify(model, Val(:update_offset), Dict(:delta => 2))
+    @test model.offset == 7
+    @test model.output[] == 10
+    notify(model, Val(:double_offset), Dict())
+    @test model.output[] == 14
+
+    @eval @handlers SeparateHandlersApp begin
+        @event :update_offset begin
+            offset += event[:delta]
+            output = 2 * offset
+        end
+    end
+    notify(model, Val(:update_offset), Dict(:delta => 3))
+    @test model.offset == 10
+    @test model.output[] == 20
 
     @eval @app begin
         @in input = 2
         @out output = 0
+        count = 1, NON_REACTIVE
     end
 
     @eval @handlers begin
         @onchange input begin
             output = 3 * input
         end
+        @event :increment begin
+            count += 1
+            output = input + count
+        end
     end
 
     @eval implicit_model = @init
     implicit_model.input[] = 4
     @test implicit_model.output[] == 12
+    notify(implicit_model, Val(:increment), Dict())
+    @test implicit_model.count == 2
+    @test implicit_model.output[] == 6
 end
 
 @testitem "Reactive API (explicit) with mixins and handlers" setup=[StippleTestSetup] begin
