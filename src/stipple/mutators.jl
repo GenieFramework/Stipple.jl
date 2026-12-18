@@ -8,7 +8,7 @@ Change the content of a Reactive field without triggering the listeners.
 If priorities are specified, the respective listeners are exempted from being triggered.
 """
 function setindex_withoutwatchers!(field::Reactive{T}, val, priorities::Int...) where T
-  field.o.val = val
+  field.val = val
   notify(field, ∉(priorities))
 
   return field

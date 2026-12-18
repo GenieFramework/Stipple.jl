@@ -18,6 +18,7 @@ jobs:
   julia-ci:
     uses: julia-testitems/testitem-workflow/.github/workflows/juliaci.yml@v2
     with:
+      include-beta-versions: true
       include-windows-x86: false
       allow-failure: "*~x86,*:macos-26-intel"
     permissions: write-all

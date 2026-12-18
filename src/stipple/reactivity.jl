@@ -1,5 +1,14 @@
 const REVISE_DEBUG_INFO = RefValue(false)
 
+const REACTIVE_REVISION = Threads.Atomic{UInt64}(0)
+next_reactive_revision() = Threads.atomic_add!(REACTIVE_REVISION, UInt64(1)) + UInt64(1)
+
+mutable struct ReactiveLock
+  lock::ReentrantLock
+  revision::UInt64
+end
+ReactiveLock() = ReactiveLock(ReentrantLock(), next_reactive_revision())
+
 """
         mutable struct Reactive{T} <: Observables.AbstractObservable{T}
 
@@ -19,7 +28,7 @@ mutable struct Reactive{T} <: Observables.AbstractObservable{T}
   r_mode::Int
   no_backend_watcher::Bool
   no_frontend_watcher::Bool
-  lock::Union{Nothing, ReentrantLock}
+  lock::Union{Nothing, ReactiveLock}
 
   # Guards `o`'s value and listener list once installed. Every entry point
   # that touches them (getindex/setindex!/on/off/notify, plus the :val/r[!]
@@ -33,12 +42,6 @@ mutable struct Reactive{T} <: Observables.AbstractObservable{T}
   # sequential WS message loop is never actually subject to concurrent
   # access, so most fields never need a lock at all and stay at this type's
   # pre-lock performance/memory baseline for their entire lifetime.
-  # `synchronize!` is what installs a real lock (see `ensure_lock!` below),
-  # since it's the one documented, built-in mechanism that shares a Reactive
-  # across sessions/threads. Directly using Observables.jl primitives that
-  # dispatch to another thread (e.g. `Observables.throttle`'s internal
-  # `Timer`) on a Reactive that was never `synchronize!`-linked is not
-  # covered by this — see the module docs for `synchronize!`.
   Reactive{T}() where {T} = new{T}(Observable{T}(), PUBLIC, false, false, nothing)
   Reactive{T}(o, no_bw::Bool = false, no_fw::Bool = false) where {T} = new{T}(o, PUBLIC, no_bw, no_fw, nothing)
   Reactive{T}(o, mode::Int, no_bw::Bool = false, no_fw::Bool = false) where {T} = new{T}(o, mode, no_bw, no_fw, nothing)
@@ -47,53 +50,44 @@ mutable struct Reactive{T} <: Observables.AbstractObservable{T}
   # weight from an abandoned validity-check experiment (see git history),
   # never read anywhere even when it was introduced.
   Reactive{T}(o, mode::Int, no_bw::Bool, no_fw::Bool, s::AbstractString) where {T} = new{T}(o, mode, no_bw, no_fw, nothing)
-  # `updatemode & LOCKABLE` installs a real lock right at construction — no
-  # need to go through `ensure_lock!`'s bootstrap-race guard here, since a
-  # freshly-constructed object has no other reference that could be racing
-  # to install a lock on it concurrently.
   Reactive{T}(o, mode::Int, updatemode::Int) where {T} = new{T}(o, mode, updatemode & NO_BACKEND_WATCHER != 0, updatemode & NO_FRONTEND_WATCHER != 0,
-                                                                 updatemode & LOCKABLE != 0 ? ReentrantLock() : nothing)
+                                                                 updatemode & LOCKABLE != 0 ? ReactiveLock() : nothing)
 
   # Construct an Reactive{Any} without runtime dispatch
   Reactive{Any}(@nospecialize(o)) = new{Any}(Observable{Any}(o), PUBLIC, false, false, nothing)
 end
 
 """
-    _maybe_lock(f::Function, lock::Union{Nothing, ReentrantLock})
+    _maybe_lock(f::Function, lock::Union{Nothing, ReactiveLock})
 
 Runs `f()` under `lock` if one is present, otherwise runs it directly. Used
-throughout `Reactive`'s methods so a never-`synchronize!`-linked instance
+throughout `Reactive`'s methods so an instance without locking enabled
 (the overwhelming majority) pays no locking cost at all.
 """
 _maybe_lock(f::Function, ::Nothing) = f()
-_maybe_lock(f::Function, l::ReentrantLock) = lock(f, l)
+_maybe_lock(f::Function, state::ReactiveLock) = lock(f, state.lock)
+
+function update_revision!(r::Reactive)
+  state = getfield(r, :lock)
+  state === nothing && return nothing
+  state.revision = next_reactive_revision()
+end
 
 const REACTIVE_LOCK_INSTALL_LOCK = ReentrantLock()
 
 """
-    ensure_lock!(r::Reactive) -> ReentrantLock
+    enable_locking!(r::Reactive) -> Reactive
 
-Installs a real lock on `r` if it doesn't have one yet, and returns it.
-Called by `synchronize!` to upgrade a `Reactive` to thread-safe on demand,
-the first time it's linked to another observable. Guarded by a single small
-global lock, since installing a lock is rare (only at `synchronize!` time),
-not something every field access needs to pay for — two sessions racing to
-`synchronize!` the same not-yet-shared `Reactive` at once could otherwise
-each install their own lock and leave the other's writes unprotected.
+Install a lock if needed and return `r`. Call this before `r` becomes
+accessible to concurrent tasks; enabling locking while an operation is in
+progress does not protect that operation.
 """
-function ensure_lock!(r::Reactive)
-  l = getfield(r, :lock)
-  l === nothing || return l
+function enable_locking!(r::Reactive)
   lock(REACTIVE_LOCK_INSTALL_LOCK) do
-    l2 = getfield(r, :lock)
-    if l2 === nothing
-      l2 = ReentrantLock()
-      setfield!(r, :lock, l2)
-    end
-    l2
+    getfield(r, :lock) === nothing && setfield!(r, :lock, ReactiveLock())
   end
+  r
 end
-ensure_lock!(::Observables.AbstractObservable) = nothing
 
 """
         mutable struct Reactive{T} <: Observables.AbstractObservable{T}
@@ -142,20 +136,22 @@ function Base.setindex!(r::Reactive{T}, val) where T
   # duration of every listener's work — including, for a `synchronize!`-linked
   # hub, every other session's own cascaded update.
   o = getfield(r, :o)
-  ls = _maybe_lock(getfield(r, :lock)) do
-    if o.ignore_equal_values && isequal(o.val, val)
+  snapshot = _maybe_lock(getfield(r, :lock)) do
+    invalid = if hasfield(typeof(o), :isinvalid)
+      o.isinvalid !== nothing && o.isinvalid(o.val, val)
+    else
+      hasfield(typeof(o), :ignore_equal_values) && o.ignore_equal_values && isequal(o.val, val)
+    end
+    if invalid
       nothing
     else
       o.val = val
-      copy(Observables.listeners(o))
+      (o.val, copy(Observables.listeners(o)), update_revision!(r))
     end
   end
-  ls === nothing && return false
-  for (_, f) in ls
-    result = Base.invokelatest(f, val)
-    result isa Consume && result.x && return true
-  end
-  return false
+  snapshot === nothing && return false
+  stored_value, ls, revision = snapshot
+  notify_listeners(stored_value, ls, nothing, revision)
 end
 
 # pass indexing and property methods to referenced variable
@@ -166,14 +162,17 @@ function Base.getindex(r::Reactive{T}, arg1, args...) where T
 end
 
 function Base.setindex!(r::Reactive{T}, val, arg1, args...) where T
-  _maybe_lock(getfield(r, :lock)) do
+  stored_value, callbacks, revision = _maybe_lock(getfield(r, :lock)) do
     setindex!(getfield(r, :o).val, val, arg1, args...)
-    notify(r)
+    (r[], copy(Observables.listeners(r)), update_revision!(r))
   end
+  notify_listeners(stored_value, callbacks, nothing, revision)
 end
 
 Base.setindex!(r::Reactive, val, ::typeof(!)) = _maybe_lock(getfield(r, :lock)) do
   getfield(r, :o).val = val
+  update_revision!(r)
+  val
 end
 Base.getindex(r::Reactive, ::typeof(!)) = _maybe_lock(getfield(r, :lock)) do
   getfield(r, :o).val
@@ -189,7 +188,9 @@ function Base.getproperty(r::Reactive{T}, field::Symbol) where T
         getfield(r, :o).val
       end
     else
-      getproperty(getfield(r, :o).val, field)
+      _maybe_lock(getfield(r, :lock)) do
+        getproperty(getfield(r, :o).val, field)
+      end
     end
   end
 end
@@ -202,10 +203,15 @@ function Base.setproperty!(r::Reactive{T}, field::Symbol, val) where T
     if field == :val
       _maybe_lock(getfield(r, :lock)) do
         getfield(r, :o).val = val
+        update_revision!(r)
+        val
       end
     else
-      setproperty!(getfield(r, :o).val, field, val)
-      notify(r)
+      stored_value, callbacks, revision = _maybe_lock(getfield(r, :lock)) do
+        setproperty!(getfield(r, :o).val, field, val)
+        (r[], copy(Observables.listeners(r)), update_revision!(r))
+      end
+      notify_listeners(stored_value, callbacks, nothing, revision)
     end
   end
 end
@@ -234,22 +240,54 @@ function Observables.on(f, r::Reactive; weak::Bool = false, priority::Int = 0, u
   # to and locks a DIFFERENT Reactive, and holding this one's lock across that
   # is exactly the cross-lock nesting that risks a deadlock.
   o = getfield(r, :o)
-  val = _maybe_lock(getfield(r, :lock)) do
+  val, revision = _maybe_lock(getfield(r, :lock)) do
     Observables.register_callback(o, priority, f)
-    for g in Observables.addhandler_callbacks
-      g(f, o)
-    end
-    update ? o[] : nothing
+    (update ? o[] : nothing, update && f isa SyncListener ? update_revision!(r) : nothing)
   end
-  update && f(val)
-  return Observables.ObserverFunction(f, o, weak)
+  for g in Observables.addhandler_callbacks
+    g(f, r)
+  end
+  if update
+    revision === nothing ? f(val) : f(val, revision)
+  end
+  return Observables.ObserverFunction(f, r, weak)
 end
 
-Observables.off(r::Reactive, obsfunc::Observables.ObserverFunction) = _maybe_lock(getfield(r, :lock)) do
-  Observables.off(getfield(r, :o), obsfunc)
+Observables.off(r::Reactive, obsfunc::Observables.ObserverFunction) = Observables.off(r, obsfunc.f)
+function remove_observer!(observable::AbstractObservable, f)
+  state = observable isa Reactive ? getfield(observable, :lock) : nothing
+  _maybe_lock(state) do
+    callbacks = Observables.listeners(observable)
+    index = findfirst(callback -> last(callback) === f, callbacks)
+    index === nothing && return false
+    deleteat!(callbacks, index)
+    true
+  end
 end
-Observables.off(r::Reactive, f) = _maybe_lock(getfield(r, :lock)) do
-  Observables.off(getfield(r, :o), f)
+
+function Observables.off(r::Reactive, f)
+  removed = if f isa SyncListener
+    lock(SYNC_REGISTRATION_LOCK) do
+      remove_observer!(r, f)
+    end
+  else
+    remove_observer!(r, f)
+  end
+  if removed
+    for callback in Observables.removehandler_callbacks
+      callback(r, f)
+    end
+  end
+  removed
+end
+
+function notify_listeners(val, listeners, priority = nothing, revision = nothing)
+  for (p, f) in listeners
+    priority === nothing || (priority isa Int ? p == priority : priority(p)) || continue
+    result = revision !== nothing && f isa SyncListener ? Base.invokelatest(f, val, revision) : Base.invokelatest(f, val)
+    result isa Consume && result.x && return true
+  end
+  false
 end
 
 function Base.notify(r::Reactive)
@@ -257,27 +295,18 @@ function Base.notify(r::Reactive)
   # lock, then invoke listeners after releasing it, so a slow/cascading
   # listener never blocks other threads from touching this Reactive.
   o = getfield(r, :o)
-  val, ls = _maybe_lock(getfield(r, :lock)) do
-    (o[], copy(Observables.listeners(o)))
+  val, ls, revision = _maybe_lock(getfield(r, :lock)) do
+    (o[], copy(Observables.listeners(o)), update_revision!(r))
   end
-  for (_, f) in ls
-    result = Base.invokelatest(f, val)
-    result isa Consume && result.x && return true
-  end
-  return false
+  notify_listeners(val, ls, nothing, revision)
 end
 
 function Base.notify(r::Reactive, priority::Union{Int, Function, Nothing})
   o = getfield(r, :o)
-  val, ls = _maybe_lock(getfield(r, :lock)) do
-    (o[], copy(Observables.listeners(o)))
+  val, ls, revision = _maybe_lock(getfield(r, :lock)) do
+    (o[], copy(Observables.listeners(o)), update_revision!(r))
   end
-  for (p, f) in ls
-    priority === nothing || (priority isa Int ? p == priority : priority(p)) || continue
-    result = Base.invokelatest(f, val)
-    result isa Consume && result.x && return true
-  end
-  return false
+  notify_listeners(val, ls, priority, revision)
 end
 
 @static if isdefined(Observables, :appendinputs!)
@@ -367,7 +396,7 @@ struct MixinExpr
 end
 
 export @vars, @define_mixin, @clear_cache, clear_cache, @clear_route, clear_route, @mixin
-export synchronize!, unsynchronize!
+export synchronize!, unsynchronize!, enable_locking!
 
 export getchannel
 
@@ -759,23 +788,52 @@ end
 
 Stipple.Genie.Router.delete!(M::Type{<:ReactiveModel}) = Stipple.Genie.Router.delete!(Symbol(Stipple.routename(M)))
 
+"""
+    clear_route(App)
+
+Unregisters `App`'s page route, so it gets freshly re-registered the next time the app
+is served.
+"""
 function clear_route(M::Type{<:ReactiveModel})
   Stipple.Genie.Router.delete!(M)
   return nothing
 end
 
+"""
+    @clear_route App
+
+Unregisters `App`'s page route. See [`clear_route`](@ref).
+"""
 macro clear_route(App)
   :(Stipple.clear_route($(esc(App))))
 end
 
+"""
+    clear_cache(App)
+
+Clears `App`'s dependencies and route together (see [`clear_deps!`](@ref) and
+[`clear_route`](@ref)), e.g. to force a full refresh after changing how `App` is set up.
+"""
 function clear_cache(M::Type{<:ReactiveModel})
-  delete!.(RefValue(Stipple.DEPS), filter(x -> x isa Type && x <: M, keys(Stipple.DEPS)))
-  Stipple.Genie.Router.delete!(M)
+  Stipple.clear_deps!(M)
+  clear_route(M)
   return nothing
 end
 
+"""
+    @clear_cache App
+
+Clears `App`'s dependencies and route. See [`clear_cache`](@ref).
+"""
 macro clear_cache(App)
   :(Stipple.clear_cache($(esc(App))))
+end
+
+function clear_cache_subtypes(M::Type{<:ReactiveModel})
+  for AM in filter(k -> k isa DataType && k <: M, keys(Stipple.DEPS))
+    clear_cache(AM)
+  end
+  return nothing
 end
 
 function restore_constructor(::Type{T}) where T<:ReactiveModel
@@ -874,6 +932,12 @@ macro type(modelname, storage)
   else
     insert!(ex.args, 3, :(Stipple.mixins(::Type{<:$modelname}) = $mixins))
   end
+
+  # propagate the source location to the @app macro, so that the correct file and line number is shown in error messages
+  i1 = findfirst(expr -> (expr isa Expr && findfirst(e -> e isa Expr && (e.head == :struct), expr.args) !== nothing), ex.args)
+  i2 = findfirst(e -> e isa Expr && (e.head == :struct), ex.args[i1].args)
+  ex.args[i1].args[i2].args[3].args[1] isa LineNumberNode && (ex.args[i1].args[i2].args[3].args[1] = __source__)
+  
   ex |> esc
 end
 
@@ -992,12 +1056,68 @@ _snapshot_listeners(o::Reactive) = _maybe_lock(getfield(o, :lock)) do
 end
 _snapshot_listeners(o::AbstractObservable) = copy(Observables.listeners(o))
 
+struct SyncListener{O<:AbstractObservable} <: Function
+  target::O
+  priority::Int
+end
+
+const SYNC_REGISTRATION_LOCK = ReentrantLock()
+
+function Observables.off(observable::Observable, listener::SyncListener)
+  removed = lock(SYNC_REGISTRATION_LOCK) do
+    remove_observer!(observable, listener)
+  end
+  if removed
+    for callback in Observables.removehandler_callbacks
+      callback(observable, listener)
+    end
+  end
+  removed
+end
+
+function register_sync_listener(listener::SyncListener, source::AbstractObservable, priority::Int; update = false)
+  if source isa Reactive
+    observable = getfield(source, :o)
+    value, revision = _maybe_lock(getfield(source, :lock)) do
+      Observables.register_callback(observable, priority, listener)
+      (update ? observable[] : nothing, update ? update_revision!(source) : nothing)
+    end
+  else
+    Observables.register_callback(source, priority, listener)
+    value, revision = update ? source[] : nothing, nothing
+  end
+  Observables.ObserverFunction(listener, source, false), value, revision
+end
+
+function (listener::SyncListener)(value)
+  listener.target.val = value
+  notify(listener.target, !=(listener.priority))
+end
+
+function (listener::SyncListener)(value, revision::UInt64)
+  target = listener.target
+  if !(target isa Reactive) || getfield(target, :lock) === nothing
+    return listener(value)
+  end
+
+  state = getfield(target, :lock)
+  snapshot = _maybe_lock(state) do
+    revision <= state.revision && return nothing
+    observable = getfield(target, :o)
+    observable.val = value
+    state.revision = revision
+    (observable.val, copy(Observables.listeners(observable)))
+  end
+  snapshot === nothing && return false
+  stored_value, callbacks = snapshot
+  notify_listeners(stored_value, callbacks, !=(listener.priority), revision)
+end
+
 function get_synced_observers(o::AbstractObservable)
   oo = AbstractObservable[]
   for cb in getindex.(_snapshot_listeners(o), 2)
-      p = propertynames(cb)
-      (length(p) == 2 && p[1] == :priority && p[2] ∈ (:o1, :o2)) || continue
-      push!(oo, getfield(cb, p[2]))
+      cb isa SyncListener || continue
+      push!(oo, cb.target)
   end
   unique!(oo)
 end
@@ -1005,8 +1125,7 @@ end
 function get_syncing_listeners(o::AbstractObservable)
   cbs = Function[]
   for cb in getindex.(_snapshot_listeners(o), 2)
-      p = propertynames(cb)
-      (length(p) == 2 && p[1] == :priority && p[2] ∈ (:o1, :o2)) || continue
+      cb isa SyncListener || continue
       push!(cbs, cb)
   end
   return cbs
@@ -1161,42 +1280,47 @@ that have been replaced by page reloading or navigation.
 A plain `Observable` (as used for `X`/`XX` above) has no locking of its own and is not
 protected against concurrent access from multiple sessions under
 `server_ws_handler_mode = :threads` — use a `Reactive` for any hub that will be
-`synchronize!`-linked from more than one session. A `Reactive` starts without a lock and
-only gets one installed the first time it's passed to `synchronize!`; fields that are
-never synchronized stay lock-free for their entire lifetime.
+`synchronize!`-linked from more than one session. Enable locking on every shared
+`Reactive` with `enable_locking!` before it is accessible to concurrent tasks,
+or declare model fields with `@in :lockable`. When all synchronized participants
+are lock-enabled `Reactive`s, delayed updates cannot overwrite newer values.
+Intermediate updates may be skipped. A handler returning `Consume(true)` can
+still stop propagation. Plain `Observable`s and Reactives without locking do
+not provide this ordering guarantee.
 """
 function synchronize!(o1::AbstractObservable, o2::AbstractObservable; priority::Union{Int,Nothing} = nothing, update = true, bidirectional = true)
-  # This is the one documented, built-in mechanism that shares an observable
-  # across sessions/threads, so it's what upgrades a Reactive from lock-free
-  # to thread-safe — see ensure_lock!'s docstring and the Reactive struct docs.
-  ensure_lock!(o1)
-  ensure_lock!(o2)
+  registration = lock(SYNC_REGISTRATION_LOCK) do
+    if priority === nothing
+      priorities = getindex.(_snapshot_listeners(o2), 1)
+      union!(priorities, getindex.(_snapshot_listeners(o1), 1))
+      setdiff!(priorities, typemin(Int))
+      priority = isempty(priorities) ? -1 : minimum(priorities) - 1
+    end
 
-  if priority === nothing
-    priorities = getindex.(_snapshot_listeners(o2), 1)
-    bidirectional || union!(priorities, getindex.(_snapshot_listeners(o1), 1))
-    setdiff!(priorities, typemin(Int))
-    priority = isempty(priorities) ? -1 : minimum(priorities) - 1
+    loop_check(o1, o2) && return nothing
+    first_listener = SyncListener(o1, priority)
+    first_handle, value, revision = register_sync_listener(first_listener, o2, priority; update)
+    handles = ObserverFunction[first_handle]
+    if bidirectional
+      second_handle, _, _ = register_sync_listener(SyncListener(o2, priority), o1, priority)
+      push!(handles, second_handle)
+    end
+    handles, value, revision
   end
 
-  if loop_check(o1, o2)
+  if registration === nothing
     @warn "Synchronization loop detected, skipping synchronization"  
     return ObserverFunction[]
   end
 
-  function update_o1(x)
-    o1.val = x
-    notify(o1, !=(priority))
+  handles, value, revision = registration
+  for handle in handles, callback in Observables.addhandler_callbacks
+    callback(handle.f, handle.observable)
   end
-  function update_o2(x)
-    o2.val = x
-    notify(o2, !=(priority))
+  if update
+    revision === nothing ? handles[1].f(value) : handles[1].f(value, revision)
   end
-  if bidirectional
-    ObserverFunction[on(update_o1, o2; update, priority), on(update_o2, o1; priority)]
-  else
-    ObserverFunction[on(update_o1, o2; update, priority)]
-  end
+  handles
 end
 
 
@@ -1245,20 +1369,28 @@ function unsynchronize!(o::AbstractObservable, o_sync::Union{AbstractObservable,
   # two runs to cover all unidirectional syncs if two observables are passed
   # single run if o2 === nothing, readonyly syncs from other observables are not removed
   # however, unidirectional syncs to other observables are removed
-  for (o1, o2) in zip(oo1, oo2)
-    cbs1 = get_syncing_listeners(o1)
-    for cb in cbs1
-      fieldname = propertynames(cb)[2]
-      o_source = getfield(cb, fieldname)
-      o2 === nothing || o_source === o2 || continue
-      # remove back syncs if o2 === nothing  
-      if o2 === nothing
-        cbs2 = filter!(o -> getfield(o, propertynames(o)[2]) === o1, get_syncing_listeners(o_source))
-        off.(RefValue(o_source), cbs2)
+  removed = Tuple{AbstractObservable, Function}[]
+  lock(SYNC_REGISTRATION_LOCK) do
+    for (o1, o2) in zip(oo1, oo2)
+      cbs1 = get_syncing_listeners(o1)
+      for cb in cbs1
+        o_source = cb.target
+        o2 === nothing || o_source === o2 || continue
+        # remove back syncs if o2 === nothing
+        if o2 === nothing
+          cbs2 = filter!(cb -> cb.target === o1, get_syncing_listeners(o_source))
+          for back in cbs2
+            remove_observer!(o_source, back) && push!(removed, (o_source, back))
+          end
+        end
+        remove_observer!(o1, cb) && push!(removed, (o1, cb))
       end
-      off(o1, cb)
     end
   end
+  for (source, listener) in removed, callback in Observables.removehandler_callbacks
+    callback(source, listener)
+  end
+  nothing
 end
 
 const DEBUG_MODELS = OrderedDict{String, ReactiveModel}()

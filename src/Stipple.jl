@@ -236,8 +236,11 @@ delete all channels that are associated with this channelname
 """
 function delete_channels(channelname::Union{Symbol, AbstractString})
   r = Regex("/?$channelname", "i")
+  # channels() returns a snapshot vector, so deleting while looping is safe;
+  # delete_channel! takes Router._channels_lock, which a bare delete! on the
+  # LittleDict does not (it can tear keys/vals against a concurrent push!)
   for c in Genie.Router.channels()
-    startswith(String(c.name), r) && delete!(Genie.Router._channels, c.name)
+    startswith(String(c.name), r) && Genie.Router.delete_channel!(c.name)
   end
 end
 
@@ -436,6 +439,14 @@ include("stipple/parsers.jl")
 
 #===#
 
+"""
+    HEADLESS_CHANNEL
+
+The channel name of a model created with `init(...; headless = true)`. Such a model has no clients, so `push!` returns without sending.
+`channelfactory` creates names of 32 random uppercase letters, which cannot be equal to it.
+"""
+const HEADLESS_CHANNEL = "HEADLESS"
+
 function channelfactory(length::Int = 32)
   randstring('A':'Z', length)
 end
@@ -579,10 +590,17 @@ end
                     debounce::Int = JS_DEBOUNCE_TIME,
                     throttle::Int = JS_THROTTLE_TIME,
                     transport::Module = Genie.WebChannels,
-                    core_theme::Bool = true)::M where {M<:ReactiveModel, S<:AbstractString}
+                    core_theme::Bool = true,
+                    always_register_channels::Bool = ALWAYS_REGISTER_CHANNELS[],
+                    headless::Bool = false)::M where {M<:ReactiveModel, S<:AbstractString}
 
 Initializes the reactivity of the model `M` by setting up the custom JavaScript for integrating with the Vue.js
 frontend and perform the 2-way backend-frontend data sync. Returns the instance of the model.
+
+With `headless = true` the model is created for use without a browser, for example for calculations on a copy of a model:
+the observers that send every change to the clients are not attached (`setup`), no channels and routes are registered, no purge
+timer is started and the model is not entered into `LAST_ACTIVITY`. Its channel is `Stipple.HEADLESS_CHANNEL`, and `push!` returns
+`false` without trying to send. The `@onchange` handlers are not affected.
 
 ### Example
 
@@ -598,7 +616,8 @@ function init(t::Type{M};
               throttle::Int = JS_THROTTLE_TIME,
               transport::Module = Genie.WebChannels,
               core_theme::Bool = true,
-              always_register_channels::Bool = ALWAYS_REGISTER_CHANNELS[])::M where {M<:ReactiveModel, S<:AbstractString}
+              always_register_channels::Bool = ALWAYS_REGISTER_CHANNELS[],
+              headless::Bool = false)::M where {M<:ReactiveModel, S<:AbstractString}
 
   webtransport!(transport)
   AM = get_abstract_type(M)
@@ -608,6 +627,7 @@ function init(t::Type{M};
   transport == Genie.WebChannels || (Genie.config.websockets_server = false)
   ok_response = "OK"
 
+  headless && (channel = HEADLESS_CHANNEL)
   channel === nothing && (channel = channelfactory())
   setchannel(model, channel)
 
@@ -623,12 +643,12 @@ function init(t::Type{M};
   end
 
   # add a timer that checks if the model is outdated and if so prepare the model to be garbage collected
-  LAST_ACTIVITY[Symbol(getchannel(model))] = now()
+  headless || (LAST_ACTIVITY[Symbol(getchannel(model))] = now())
 
-  Genie.Util.isprecompiling() || Timer(setup_purge_checker(model), PURGE_CHECK_DELAY[], interval = PURGE_CHECK_DELAY[])
+  headless || Genie.Util.isprecompiling() || Timer(setup_purge_checker(model), PURGE_CHECK_DELAY[], interval = PURGE_CHECK_DELAY[])
 
   # register channels and routes only if within a request
-  if haskey(Genie.Router.params(), :CHANNEL) || haskey(Genie.Router.params(), :ROUTE) || always_register_channels
+  if !headless && (haskey(Genie.Router.params(), :CHANNEL) || haskey(Genie.Router.params(), :ROUTE) || always_register_channels)
     if is_channels_webtransport()
       Genie.Assets.channels_subscribe(channel)
     else
@@ -776,7 +796,7 @@ function init(t::Type{M};
 
   haskey(DEPS, AM) || (DEPS[AM] = stipple_deps(AM, vue_app_name, debounce, throttle, core_theme, endpoint, transport))
 
-  setup(model, channel)
+  headless ? model : setup(model, channel)
 end
 
 function routename(::Type{M}) where M<:ReactiveModel
@@ -784,6 +804,19 @@ function routename(::Type{M}) where M<:ReactiveModel
   s = replace(replace(replace(string(AM), "." => "_"), r"^var\"#+" =>""), r"#+" => "_")
   replace(s, r"[^0-9a-zA-Z_]+" => "")
 end
+
+"""
+    js_cache(::Type{<:ReactiveModel}) :: Tuple{Int, String}
+
+Returns `(maxage, version)` controlling HTTP caching of the model's generated Vue
+integration JS (served from [`stipple_deps`](@ref)): `maxage` is the `Cache-Control`
+max-age in seconds, and `version` is appended as a `?v=version` query parameter to the
+served URL so that bumping it busts any previously cached copy.
+
+Defaults to `(0, "")` -- no caching, i.e. today's always-fresh behavior. Overridden per
+model via the [`@cache`](@ref) macro.
+"""
+js_cache(::Any) = (0, "")
 
 function gb_stipple_dir()
   gbdir = get(ENV, "GB_DIR", joinpath(Base.DEPOT_PATH[1], "geniebuilder"))
@@ -808,10 +841,19 @@ end
 function stipple_deps(::Type{M}, vue_app_name, debounce, throttle, core_theme, endpoint, transport)::Function where {M<:ReactiveModel}
   () -> begin
     context = parentmodule(M)
+    maxage, version = js_cache(M)
+    # Genie's router matches on path only (query strings are stripped before matching), so the
+    # route itself never needs to know about `version` -- only the URL handed to the browser does,
+    # in order to bust any previously cached copy when the developer bumps @cache.
+    query = maxage > 0 ? "?v=$version" : ""
+
     if ! Genie.Assets.external_assets(assets_config)
       if ! Genie.Router.isroute(Symbol(routename(M)))
-        Genie.Router.route(Genie.Assets.asset_route(assets_config, :js, file = endpoint), named = Symbol(routename(M))) do 
-          Genie.Renderer.Js.js(Stipple.Elements.vue_integration(M; vue_app_name, debounce, throttle, core_theme, transport); context)
+        headers = maxage > 0 ?
+          Genie.Renderer.HTTPHeaders(["Cache-Control" => "public, max-age=$maxage"]) :
+          Genie.Renderer.HTTPHeaders()
+        Genie.Router.route(Genie.Assets.asset_route(assets_config, :js, file = endpoint), named = Symbol(routename(M))) do
+          Genie.Renderer.Js.js(Stipple.Elements.vue_integration(M; vue_app_name, debounce, throttle, core_theme, transport); context, headers)
         end
       end
     end
@@ -820,7 +862,7 @@ function stipple_deps(::Type{M}, vue_app_name, debounce, throttle, core_theme, e
 
     [
       if ! Genie.Assets.external_assets(assets_config)
-        Genie.Renderer.Html.script(src = Genie.Assets.asset_path(assets_config, :js, file = vue_app_name), defer = true)
+        Genie.Renderer.Html.script(src = Genie.Assets.asset_path(assets_config, :js, file = vue_app_name, query = query), defer = true)
       else
         Genie.Renderer.Html.script([
           Genie.Renderer.Js.js(Stipple.Elements.vue_integration(M; vue_app_name, debounce, throttle, core_theme, transport); context).body |> String
@@ -877,6 +919,8 @@ function Base.push!(app::M, vals::Pair{Symbol,T};
                     channel::String = getchannel(app),
                     except::Union{Nothing,UInt,Vector{UInt}} = nothing,
                     restrict::Union{Nothing,UInt,Vector{UInt}} = nothing)::Bool where {T,M<:ReactiveModel}
+  channel == HEADLESS_CHANNEL && return false   # no clients
+
   try
     use_model_storage() && Stipple.ModelStorage.Sessions.store(app)
   catch ex
@@ -982,6 +1026,7 @@ function deps_routes(channel::String = Stipple.channel_js_name; core_theme::Bool
 
     if is_channels_webtransport()
       Genie.Assets.channels_route(Genie.Assets.jsliteral(channel))
+      Genie.Assets.keepalive_route()
     else
       Genie.Assets.webthreads_route(Genie.Assets.jsliteral(channel))
     end
@@ -992,12 +1037,6 @@ function deps_routes(channel::String = Stipple.channel_js_name; core_theme::Bool
     add_fileroute(assets_config, "stipplecore.js"; basedir)
     add_fileroute(assets_config, "vue_filters.js"; basedir)
     add_fileroute(assets_config, "mixins.js"; basedir)
-
-    if Genie.config.webchannels_keepalive_frequency > 0 && is_channels_webtransport()
-      genie_dir = Base.pkgdir(Genie)
-      add_fileroute(Genie.assets_config, "keepalive.js"; basedir = genie_dir)
-    end
-
     add_fileroute(assets_config, "vue2compat.js"; basedir)
   end
 
@@ -1057,10 +1096,7 @@ function deps(m::M) :: Vector{String} where {M<:ReactiveModel}
     Genie.Renderer.Html.script(src = Genie.Assets.asset_path(assets_config, :js, file="mixins")),
     Genie.Renderer.Html.script(src = Genie.Assets.asset_path(assets_config, :js, file="vue2compat")),
 
-    (
-      (Genie.config.webchannels_keepalive_frequency > 0 && is_channels_webtransport()) ?
-        Genie.Renderer.Html.script(src = Genie.Assets.asset_path(Genie.assets_config, :js, file="keepalive"), defer=true) : ""
-    )
+    (is_channels_webtransport() ? Genie.Assets.keepalive_script_tag() : "")
   ]
 
   injectdeps(output, M)
@@ -1086,11 +1122,19 @@ deps!(m::Any, v::Vector{Union{Function, Module}}) = deps!.(RefValue(m), v)
 deps!(m::Any, t::Tuple) = [deps!(m, f) for f in t]
 deps!(m, args...) = [deps!(m, f) for f in args]
 
+"""
+    clear_deps!(App)
+
+Removes `App`'s registered dependencies (as added via `@deps`/`deps!`), so the next
+`@init`/`setup` call starts from a clean slate.
+"""
 function clear_deps!(M::Type{<:ReactiveModel})
-  delete!(DEPS, M)
-  model_prefix = "_$(vm(M))_"
-  for k in keys(Stipple.DEPS)
-    k isa Symbol && startswith("$k", model_prefix) && delete!(DEPS, k)
+  AM = get_abstract_type(M)
+  delete!(DEPS, AM)
+  model_prefix = "_$(vm(AM))_"
+  # we need to filter, because delete! in a loop over keys of a LittleDict is dangerous
+  for k in filter(k -> k isa Symbol && startswith("$k", model_prefix), keys(Stipple.DEPS))
+    delete!(DEPS, k)
   end
 end
 
@@ -1504,6 +1548,37 @@ function off!(@nospecialize(o::Observables.AbstractObservable), index::Union{Abs
   success
 end
 
+function off_reactive!(o::Reactive, index::Union{Nothing, AbstractRange{<:Integer}, Vector{<:Integer}})
+  if index !== nothing && !allunique(index)
+    @info "All indices must be distinct"
+    return falses(length(index))
+  end
+
+  removed, success = lock(SYNC_REGISTRATION_LOCK) do
+    _maybe_lock(getfield(o, :lock)) do
+      callbacks = Observables.listeners(o)
+      indices = index === nothing ? collect(eachindex(callbacks)) : index
+      success = falses(length(indices))
+      removed = Any[]
+      for (i, n) in enumerate(reverse(sort(indices)))
+        if 0 < n <= length(callbacks)
+          push!(removed, last(callbacks[n]))
+          deleteat!(callbacks, n)
+          success[length(indices) - i + 1] = true
+        end
+      end
+      removed, success
+    end
+  end
+  for listener in removed, callback in Observables.removehandler_callbacks
+    callback(o, listener)
+  end
+  success
+end
+
+off!(o::Reactive, index::Union{AbstractRange{<:Integer}, Vector{<:Integer}}) = off_reactive!(o, index)
+off!(o::Reactive) = off_reactive!(o, nothing)
+
 off!(@nospecialize(o::Observables.AbstractObservable), index::Integer) = off!(o, [index])[1]
 
 """
@@ -1551,7 +1626,6 @@ using Stipple.ReactiveTools
 end
 
 using Stipple.ReactiveTools
-using Suppressor
 
 @stipple_precompile begin
   ui() = [cell("hello"), row("world"), htmldiv("Hello World")]
@@ -1561,7 +1635,7 @@ using Suppressor
     page(model, ui) |> html
   end
   precompile_get("/", retry = false)
-  @suppress ws_client_send(timeout = 60)
+  ws_client_send(timeout = 60, verbose = false)
   deps_routes(core_theme = true)
   precompile_get(Genie.Assets.asset_path(assets_config, :js, file = "stipplecore"))
   delete!(Stipple.DEPS, Stipple.PrecompileApp)

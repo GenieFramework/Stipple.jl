@@ -27,6 +27,9 @@ export @page, @init, @handlers, @app, @appname, @app_mixin, @modelstorage, @hand
 export @methods, @watch, @computed, @client_data, @add_client_data
 export @props, @template, @name, @components
 
+# HTTP caching of the generated Vue integration JS
+export @cache
+
 export @before_create, @created, @before_mount, @mounted, @before_update, @updated, @activated, @deactivated, @before_destroy, @destroyed, @error_captured
 
 export @fixtype, @freetype
@@ -227,11 +230,21 @@ macro type()
 end
 
 import Stipple.@clear_cache
+"""
+    @clear_cache
+
+Like `@clear_cache App`, but for the (implicit) app defined in the current module.
+"""
 macro clear_cache()
   :(Stipple.clear_cache(Stipple.@type)) |> esc
 end
 
 import Stipple.@clear_route
+"""
+    @clear_route
+
+Like `@clear_route App`, but for the (implicit) app defined in the current module.
+"""
 macro clear_route()
   :(Stipple.clear_route(Stipple.@type)) |> esc
 end
@@ -627,7 +640,7 @@ end
 """
 macro private end
 
-for (fn, mode) in [(:in, :PUBLIC), (:out, :READONLY), (:jsfn, :JSFUNCTION), (:private, :PRIVATE), (:readonly, :READONLY), (:public, :PUBLIC)]
+for (fn, mode) in [(:in, :PUBLIC), (:out, :READONLY), (:jsfn, :JSFUNCTION), (:jsnfn, :JSFUNCTION), (:private, :PRIVATE), (:readonly, :READONLY), (:public, :PUBLIC)]
   Core.eval(@__MODULE__, quote
     macro $fn(expr)
       expr.args[end] = Expr(:tuple, expr.args[end], $(QuoteNode(mode)))
@@ -644,7 +657,7 @@ for (fn, mode) in [(:in, :PUBLIC), (:out, :READONLY), (:jsfn, :JSFUNCTION), (:pr
   end)
 end
 
-export @in, @out, @jsfn, @private, @readonly, @public
+export @in, @out, @jsfn, @jsnfn, @private, @readonly, @public
 
 """
 ```julia
@@ -692,15 +705,35 @@ Setting priority can be useful executing code before a value is being sent to th
 e.g. for range checking before triggering expensive calculations. In the example above,
 the value of `N` is clamped to the range [0, 10] before the result is calculated.
 
+Handlers can also be defined separately after the app:
+
+```julia
+@app MyApp begin
+  @in N = 0
+  @out result = 0
+end
+
+@handlers MyApp begin
+  @onchange N begin
+    result = 10 * N
+  end
+end
+```
+
 In any handler you can abort the handler queue by returning `Consume(true)`. In that case all pending
 handlers will be skipped. If a priority > 0 is set, the client will not be updated.
 """
 macro app(expr = Expr(:block))
   appname = model_typename(__module__)
-  quote
+  expr = quote
     Stipple.ReactiveTools.@app $appname $expr __GF_AUTO_HANDLERS__
     $appname
-  end |> esc
+  end
+
+  # propagate the source location to the @app macro, so that the correct file and line number is shown in error messages
+  expr.args[2].args[2] isa LineNumberNode && (expr.args[2].args[2] = __source__)
+  
+  expr |> esc
 end
 
 #===#
@@ -756,7 +789,8 @@ macro init(args...)
   end |> esc
 end
 
-function init_model(M::Type{<:ReactiveModel}, args...; kwargs...)
+function init_model(M::Type{<:ReactiveModel}, args...; headless::Bool = false,
+                    isready::Union{Nothing, Function} = headless ? Returns(true) : nothing, kwargs...)
   m = __module__ = parentmodule(M)
 
   initfn = begin
@@ -774,10 +808,15 @@ function init_model(M::Type{<:ReactiveModel}, args...; kwargs...)
     end
   end
 
-  model = initfn(M, args...; kwargs...)
+  model = initfn(M, args...; (headless ? (; headless) : (;))..., kwargs...)
   for h in model.handlers__
     model |> h
   end
+
+  # A model without a browser (`headless = true`) has no client to wait for, so it is ready at once: `isready` defaults to `m -> true`
+  # for it, `isready = nothing` leaves it not ready. The function is evaluated after the handlers have been attached, so that
+  # `@onchange isready` runs, as it does when a connected browser reports that it is ready.
+  isready === nothing || (model.isready[] = isready(model))
 
   # store model if parameter 'debug_id' is set to a valid uuid
   Stipple.store_debug_model(model)
@@ -795,11 +834,16 @@ function init_model(m::Module, args...; kwargs...)
 end
 
 macro app(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), mixin = false)
-  :(Stipple.ReactiveTools.@handlers $typename $expr $handlers_fn_name $mixin) |> esc
+  expr = :(Stipple.ReactiveTools.@handlers $typename $expr $handlers_fn_name $mixin true)
+
+  # propagate the source location to the @app macro, so that the correct file and line number is shown in error messages
+  expr.args[2] isa LineNumberNode && (expr.args[2] = __source__)
+  
+  expr |> esc
 end
 
 macro app_mixin(typename, expr, handlers_fn_name = Symbol(typename, :_handlers))
-  :(Stipple.ReactiveTools.@handlers $typename $expr $handlers_fn_name true) |> esc
+  :(Stipple.ReactiveTools.@handlers $typename $expr $handlers_fn_name true true) |> esc
 end
 
 macro handlers()
@@ -817,11 +861,12 @@ macro handlers(expr)
   end |> esc
 end
 
-macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), mixin = false)
+macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), mixin = false, redefine = false)
   expr = wrap(expr, :block)
   i_start = 1
   handlercode = []
   initcode = []
+  eventcode = []
 
   for (i, ex) in enumerate(expr.args)
     if ex isa Expr
@@ -834,6 +879,8 @@ macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), 
           insert!(ex.args, pos, :__storage__)
         end
         push!(handlercode, expr.args[i_start:i]...)
+      elseif is_event_for(ex, typename)
+        push!(eventcode, expr.args[i_start:i]...)
       else
         push!(initcode, ex)
       end
@@ -843,14 +890,25 @@ macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), 
 
   initcode_expr = macroexpand(__module__, Expr(:block, initcode...)) |> MacroTools.flatten
 
-  # if no initcode is provided and typename is already defined, don't overwrite the existing type and just declare the handlers function
+  # handlers-only declarations reuse an existing type
   storage = @eval __module__ Stipple.@var_storage($initcode_expr, $handlers_fn_name)
-  initcode_final = isempty(initcode) && isdefined(__module__, typename) ? Expr(:block) : :(Stipple.@type($typename, $storage))
+  existing_type = redefine !== true && isempty(initcode) && isdefined(__module__, typename)
+  initcode_final = existing_type ? Expr(:block) : :(Stipple.@type($typename, $storage))
   
+  # propagate the source location to the @app macro, so that the correct file and line number is shown in error messages
+  length(initcode_final.args) > 1 && initcode_final.args[2] isa LineNumberNode && (initcode_final.args[2] = __source__)
+  
+  known_vars = existing_type ? get_known_vars(@eval(__module__, $typename)) : get_known_vars(storage)
+  eventcode_final = map(eventcode) do ex
+    ex isa Expr || return ex
+    args = filter(x -> !isa(x, LineNumberNode), ex.args[2:end])
+    event_expr(typename, args[end-1], args[end], known_vars...)
+  end
+
   handlercode_final = []
   varnames = setdiff(collect(keys(storage)), Stipple.INTERNALFIELDS)
   d = LittleDict(varnames .=> varnames)
-  d_expr = :($d)
+  d_expr = existing_type ? typename : :($d)
   for ex in handlercode
     if ex isa Expr
       replace!(ex.args, :__storage__ => d_expr)
@@ -870,6 +928,7 @@ macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), 
 
   expr = quote
     $(initcode_final)
+    $(eventcode_final...)
     # no longer adequate, because the events are no longer defined in the model
     # Stipple.ReactiveTools.delete_events($typename)
 
@@ -1001,6 +1060,7 @@ function get_known_vars(storage::LittleDict)
   non_reactive_vars = Symbol[]
   for (k, v) in storage
     k in Stipple.INTERNALFIELDS && continue
+    v isa Symbol || v isa Expr && v.head == :(=) || continue
     is_reactive = v isa Symbol ? true : startswith(string(Stipple.split_expr(v)[2]), r"(Stipple\.)?R(eactive)?($|{)")
     push!(is_reactive ? reactive_vars : non_reactive_vars, k)
   end
@@ -1456,8 +1516,82 @@ function vue_options(hook_type, args...)
   end
 end
 
+"""
+    @cache(maxage)
+    @cache(App, maxage)
+
+Sets, in seconds, how long browsers may cache the JavaScript file that Stipple generates for
+your app. Without `@cache`, that file is served uncached -- the safest default while
+you're still actively changing your app.
+
+Once your app is stable, cache it to speed up page loads for your users:
+
+```julia
+@cache 3600   # cache for up to 1 hour
+```
+
+With no app name, `@cache` applies to the app defined in the current file/module. Give
+an explicit app name to target a different app, or `ReactiveModel` to set this as the
+default for *every* app in your project -- any app can still override that default with
+its own `@cache` call, regardless of which one you write first:
+
+```julia
+@cache MyApp 3600            # only this app
+@cache ReactiveModel 3600    # every app, unless it sets its own
+```
+
+Whenever you call `@cache` again with a maxage larger 0, Stipple invalidates the old file and makes
+sure browsers fetch the updated file -- you never need to tell your users to clear their cache by hand.
+
+Set `maxage` back to `0` to turn caching off again.
+
+### Example
+
+```julia
+@app MyApp begin
+  @in n = 10
+end
+
+@cache ReactiveModel 3600        # every app, as a global default
+@cache MyApp 7200                # only for the app MyApp (takes precedence over the global setting)
+```
+"""
+macro cache(maxage)
+  M = model_typename(__module__)
+  quote
+    let maxage = $(esc(maxage))
+      version = maxage == 0 ? "" : string(round(Int, time()))
+      Stipple.js_cache(::Type{<:$(esc(M))}) = (maxage, version)
+      Stipple.clear_cache_subtypes($(esc(M)))
+      nothing
+    end
+  end
+end
+
+macro cache(M, maxage)
+  quote
+    let maxage = $(esc(maxage))
+      version = maxage == 0 ? "" : string(round(Int, time()))
+      Stipple.js_cache(::Type{<:$(esc(M))}) = (maxage, version)
+      Stipple.clear_cache_subtypes($(esc(M)))
+    end
+    nothing
+  end
+end
+
 macro event(M, eventname, expr)
-  known_reactive_vars, known_non_reactive_vars = get_known_vars(@eval(__module__, $M))
+  event_expr(M, eventname, expr, get_known_vars(@eval(__module__, $M))...) |> esc
+end
+
+# `@event` inside `@app` is expanded together with the app, because the model type
+# it refers to does not exist before the app has been defined.
+function is_event_for(ex, typename)
+  ex.head == :macrocall && ex.args[1] == Symbol("@event") || return false
+  args = filter(x -> !isa(x, LineNumberNode), ex.args[2:end])
+  length(args) == 2 || length(args) == 3 && args[1] == typename
+end
+
+function event_expr(M, eventname, expr, known_reactive_vars, known_non_reactive_vars)
   known_vars = vcat(known_reactive_vars, known_non_reactive_vars)
   
   expr, _ = mask(expr, known_vars)
@@ -1471,7 +1605,7 @@ macro event(M, eventname, expr)
     function Base.notify(__model__::$M, ::Val{$T}, @nospecialize(event))
         $expr
     end
-  end |> esc
+  end
 end
 
 """
@@ -1607,6 +1741,15 @@ end
 function Base.notify(model::ReactiveModel, field::Symbol, priorities = nothing)
     notify(getfield(model, field), priorities)
 end
+
+"""
+    use_frontend(app) -> Bool
+
+Used by `@get` and `@set` for `App`-like objects (e.g. `GenieTest.App`) to decide whether a nested access
+goes to the frontend (as `app["js.path"]`) or to the backend model. The default uses the frontend only
+if there is no model; packages that define such apps can extend it, e.g. to respect a priority.
+"""
+use_frontend(app) = getfield(app, :__model__) === nothing
 
 function app_type(M::Module, expr)
   expr == :__model__ && return :ReactiveModel
@@ -1815,15 +1958,14 @@ macro set(arg, priorities = nothing, force_js = false)
     elseif M == :ReactiveModel
       model_expr(args, model, field, level, priorities) |> esc
     elseif M == :App
-      ex1 = window_expr(args, :($model.__window__), js_index)
+      ex1 = window_expr(args, model, js_index)
       # a refers to the array in args that contains the model as a.args[1],
       # so we need the original args to rename it
       a.args[1] = :($(a.args[1]).__model__)
       ex2 = model_expr(args, :($model.__model__), field, level, priorities)
-      :($model.__model__ === nothing ? $ex1 : $ex2) |> esc
+      :(Stipple.ReactiveTools.use_frontend($model) ? $ex1 : $ex2) |> esc
     else
       ex1 = window_expr(args, model, js_index)
-      ex1b = window_expr(args, :($model.__window__), js_index)
 
       ex2 = model_expr(deepcopy(args), model, field, level, priorities)
 
@@ -1831,12 +1973,12 @@ macro set(arg, priorities = nothing, force_js = false)
       ex2b = model_expr(args, :($model.__model__), field, level, priorities)
 
       window_qn = QuoteNode(:Window)
-      :(if $model isa App
-          $model.__model__ === nothing ? $ex1b : $ex2b
+      :(if $model isa ReactiveModel
+          $ex2
         elseif typeof($model).name.name == $window_qn # as we don't Electron in Stipple, we check for the name
           $ex1
-        elseif $model isa ReactiveModel
-          $ex2
+        elseif hasfield(typeof($model), :__model__) # App-like
+          Stipple.ReactiveTools.use_frontend($model) ? $ex1 : $ex2b
         else
           error("App type not supported")
         end
@@ -1879,32 +2021,29 @@ macro get(arg, force_js = false)
       if force_js
         ex1 |> esc
       else
-        :($model.__model__ === nothing ? $ex1 : $ex2) |> esc
+        :(Stipple.ReactiveTools.use_frontend($model) ? $ex1 : $ex2) |> esc
       end
     else
       ex1 = :($model[$js_index])
-      ex1b = :($model.__window__[$js_index])
 
       ex2 = args[1]
       window_qn = QuoteNode(:Window)
       if force_js
-          :(if $model isa App
-            ex1b |> esc
-          elseif typeof($model).name.name == $window_qn # as we don't Electron in Stipple, we check for the name
-            $ex1
-          elseif $model isa ReactiveModel
+          :(if $model isa ReactiveModel
             $ex2
+          elseif typeof($model).name.name == $window_qn || hasfield(typeof($model), :__model__)
+            $ex1
           else
             error("App type not supported")
           end
         ) |> esc
       else
-        :(if $model isa App
-            $model.__model__ === nothing ? $ex1b : $ex2
+        :(if $model isa ReactiveModel
+            $ex2
           elseif typeof($model).name.name == $window_qn # as we don't Electron in Stipple, we check for the name
             $ex1
-          elseif $model isa ReactiveModel
-            $ex2
+          elseif hasfield(typeof($model), :__model__) # App-like
+            Stipple.ReactiveTools.use_frontend($model) ? $ex1 : $ex2
           else
             error("App type not supported")
           end
