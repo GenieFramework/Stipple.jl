@@ -698,6 +698,21 @@ Setting priority can be useful executing code before a value is being sent to th
 e.g. for range checking before triggering expensive calculations. In the example above,
 the value of `N` is clamped to the range [0, 10] before the result is calculated.
 
+Handlers can also be defined separately after the app:
+
+```julia
+@app MyApp begin
+  @in N = 0
+  @out result = 0
+end
+
+@handlers MyApp begin
+  @onchange N begin
+    result = 10 * N
+  end
+end
+```
+
 In any handler you can abort the handler queue by returning `Consume(true)`. In that case all pending
 handlers will be skipped. If a priority > 0 is set, the client will not be updated.
 """
@@ -812,7 +827,7 @@ function init_model(m::Module, args...; kwargs...)
 end
 
 macro app(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), mixin = false)
-  expr = :(Stipple.ReactiveTools.@handlers $typename $expr $handlers_fn_name $mixin)
+  expr = :(Stipple.ReactiveTools.@handlers $typename $expr $handlers_fn_name $mixin true)
 
   # propagate the source location to the @app macro, so that the correct file and line number is shown in error messages
   expr.args[2] isa LineNumberNode && (expr.args[2] = __source__)
@@ -821,7 +836,7 @@ macro app(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), mixin
 end
 
 macro app_mixin(typename, expr, handlers_fn_name = Symbol(typename, :_handlers))
-  :(Stipple.ReactiveTools.@handlers $typename $expr $handlers_fn_name true) |> esc
+  :(Stipple.ReactiveTools.@handlers $typename $expr $handlers_fn_name true true) |> esc
 end
 
 macro handlers()
@@ -839,7 +854,7 @@ macro handlers(expr)
   end |> esc
 end
 
-macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), mixin = false)
+macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), mixin = false, redefine = false)
   expr = wrap(expr, :block)
   i_start = 1
   handlercode = []
@@ -865,17 +880,18 @@ macro handlers(typename, expr, handlers_fn_name = Symbol(typename, :_handlers), 
 
   initcode_expr = macroexpand(__module__, Expr(:block, initcode...)) |> MacroTools.flatten
 
-  # if no initcode is provided and typename is already defined, don't overwrite the existing type and just declare the handlers function
+  # handlers-only declarations reuse an existing type
   storage = @eval __module__ Stipple.@var_storage($initcode_expr, $handlers_fn_name)
-  initcode_final = isempty(initcode) && isdefined(__module__, typename) ? Expr(:block) : :(Stipple.@type($typename, $storage))
+  existing_type = redefine !== true && isempty(initcode) && isdefined(__module__, typename)
+  initcode_final = existing_type ? Expr(:block) : :(Stipple.@type($typename, $storage))
   
   # propagate the source location to the @app macro, so that the correct file and line number is shown in error messages
-  initcode_final.args[2] isa LineNumberNode && (initcode_final.args[2] = __source__)
+  length(initcode_final.args) > 1 && initcode_final.args[2] isa LineNumberNode && (initcode_final.args[2] = __source__)
   
   handlercode_final = []
   varnames = setdiff(collect(keys(storage)), Stipple.INTERNALFIELDS)
   d = LittleDict(varnames .=> varnames)
-  d_expr = :($d)
+  d_expr = existing_type ? typename : :($d)
   for ex in handlercode
     if ex isa Expr
       replace!(ex.args, :__storage__ => d_expr)

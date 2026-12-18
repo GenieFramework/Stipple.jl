@@ -30,6 +30,89 @@
     Stipple.enable_model_storage(current_storage)
 end
 
+@testitem "Reactive API without fields" setup=[StippleTestSetup] begin
+    @eval @app EmptyApp begin end
+    empty_model = @eval @init(EmptyApp, headless = true)
+    @test propertynames(empty_model) == tuple(Stipple.INTERNALFIELDS..., Stipple.AUTOFIELDS...)
+
+    @eval ready_calls = Ref(0)
+    @eval @handlers EmptyApp begin
+        @onchange isready begin
+            ready_calls[] += 1
+        end
+    end
+    @eval @init(EmptyApp, headless = true)
+    @test (@eval ready_calls[]) == 1
+
+    @eval @app EmptyApp begin
+        @onchange isready begin
+            ready_calls[] += 1
+        end
+    end
+    @eval @init(EmptyApp, headless = true)
+    @test (@eval ready_calls[]) == 2
+
+    @eval @app RedefinedApp begin
+        @in old_field = 1
+    end
+    @eval @app RedefinedApp begin end
+    redefined_model = @eval @init(RedefinedApp, headless = true)
+    @test propertynames(redefined_model) == tuple(Stipple.INTERNALFIELDS..., Stipple.AUTOFIELDS...)
+
+    @eval @app
+    implicit_model = @eval @init(headless = true)
+    @test propertynames(implicit_model) == tuple(Stipple.INTERNALFIELDS..., Stipple.AUTOFIELDS...)
+
+    @eval @app begin
+        @in old_field = 1
+    end
+    @eval @app
+    implicit_model = @eval @init(headless = true)
+    @test propertynames(implicit_model) == tuple(Stipple.INTERNALFIELDS..., Stipple.AUTOFIELDS...)
+end
+
+@testitem "Reactive API with separate handlers" setup=[StippleTestSetup] begin
+    @eval @app SeparateHandlersApp begin
+        @in input = 2
+        @in button = false
+        @out output = 0
+        offset = 5, NON_REACTIVE
+    end
+
+    @eval on_input(model) = (model.output[] += 1)
+
+    @eval @handlers SeparateHandlersApp begin
+        @onchange input begin
+            output = 2 * input + offset
+        end
+        @onchange input on_input()
+        @onbutton button begin
+            output = input + offset
+        end
+    end
+
+    @eval model = @init SeparateHandlersApp
+    model.input[] = 3
+    @test model.output[] == 12
+    model.button[] = true
+    @test model.output[] == 8
+
+    @eval @app begin
+        @in input = 2
+        @out output = 0
+    end
+
+    @eval @handlers begin
+        @onchange input begin
+            output = 3 * input
+        end
+    end
+
+    @eval implicit_model = @init
+    implicit_model.input[] = 4
+    @test implicit_model.output[] == 12
+end
+
 @testitem "Reactive API (explicit) with mixins and handlers" setup=[StippleTestSetup] begin
     @eval @app TestApp begin
         @in i = 100
