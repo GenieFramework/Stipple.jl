@@ -1548,6 +1548,37 @@ function off!(@nospecialize(o::Observables.AbstractObservable), index::Union{Abs
   success
 end
 
+function off_reactive!(o::Reactive, index::Union{Nothing, AbstractRange{<:Integer}, Vector{<:Integer}})
+  if index !== nothing && !allunique(index)
+    @info "All indices must be distinct"
+    return falses(length(index))
+  end
+
+  removed, success = lock(SYNC_REGISTRATION_LOCK) do
+    _maybe_lock(getfield(o, :lock)) do
+      callbacks = Observables.listeners(o)
+      indices = index === nothing ? collect(eachindex(callbacks)) : index
+      success = falses(length(indices))
+      removed = Any[]
+      for (i, n) in enumerate(reverse(sort(indices)))
+        if 0 < n <= length(callbacks)
+          push!(removed, last(callbacks[n]))
+          deleteat!(callbacks, n)
+          success[length(indices) - i + 1] = true
+        end
+      end
+      removed, success
+    end
+  end
+  for listener in removed, callback in Observables.removehandler_callbacks
+    callback(o, listener)
+  end
+  success
+end
+
+off!(o::Reactive, index::Union{AbstractRange{<:Integer}, Vector{<:Integer}}) = off_reactive!(o, index)
+off!(o::Reactive) = off_reactive!(o, nothing)
+
 off!(@nospecialize(o::Observables.AbstractObservable), index::Integer) = off!(o, [index])[1]
 
 """

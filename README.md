@@ -57,6 +57,14 @@ The Stipple ecosystem also includes:
 * [StipplePlotlyExport.jl](https://github.com/GenieFramework/StipplePlotlyExport.jl) - add-on for `StipplePlotly.jl` to allow server side generation and exporting of plots. 
 * [StippleLatex.jl](https://github.com/GenieFramework/StippleLatex.jl) - support for reactive Latex content based on the [Vue-Katex](https://github.com/lucpotage/vue-katex) plugin. 
 
+### News (v1.4.0)
+
+- Opt in to locking with `enable_locking!(reactive)` before concurrent access, or declare an app field with `@in :lockable`.
+- Synchronized, lock-enabled `Reactive`s reject delayed updates that would overwrite a newer value. Intermediate updates may be skipped, and `Consume(true)` can still stop propagation.
+- Define handlers in a separate `@handlers` block, and define `@event` handlers inside `@app` or `@handlers`.
+- Use `@jsfn` for JavaScript functions; the previous `@jsnfn` spelling remains available.
+- Stipple now requires Observables 0.5. Applications pinned to Observables 0.3 or 0.4 must upgrade that dependency.
+
 ### News (0.31.4 - v0.31.25):
 
 - Support GenieBuilder with Vue 3

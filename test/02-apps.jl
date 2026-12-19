@@ -1,3 +1,19 @@
+@testitem "JavaScript function macro aliases" setup=[StippleTestSetup] begin
+    @test macroexpand(@__MODULE__, :(@jsfn value = 1)) == macroexpand(@__MODULE__, :(@jsnfn value = 1))
+    @test macroexpand(@__MODULE__, :(@jsfn :lockable value = 1)) == macroexpand(@__MODULE__, :(@jsnfn :lockable value = 1))
+end
+
+@testitem "Lockable model fields" setup=[StippleTestSetup] begin
+    @eval @app LockableModelApp begin
+        @in :lockable shared = 1
+        @in local_value = 2
+    end
+
+    model = @eval @init(LockableModelApp, headless = true)
+    @test getfield(model.shared, :lock) !== nothing
+    @test getfield(model.local_value, :lock) === nothing
+end
+
 @testitem "Reactive API (explicit)" setup=[StippleTestSetup] begin
     #using .StippleTestSetup
     using Stipple.ReactiveTools

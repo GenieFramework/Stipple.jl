@@ -1,6 +1,6 @@
 name = "Stipple"
 uuid = "4acbeb90-81a0-11ea-1966-bdaff8155998"
-version = "1.3.2"
+version = "1.4.0"
 authors = ["Adrian <e@essenciary.com>"]
 
 [deps]
@@ -44,7 +44,7 @@ JSON = "1"
 Logging = "1"
 MacroTools = "0.5"
 Mixers = "0.1.2"
-Observables = "0.3, 0.4, 0.5"
+Observables = "0.5"
 OffsetArrays = "1"
 OrderedCollections = "1, 2"
 Parameters = "0.12, 0.13"
