@@ -717,7 +717,12 @@ function init(t::Type{M};
       # reject non-public types
       ( isprivate(field, model) || isreadonly(field, model) ) && return ok_response
 
-      newval = convertvalue(val, payload["newval"])
+      newval = try
+        convertvalue(val, payload["newval"])
+      catch ex
+        @error "Error converting a value of type $(typeof(payload["newval"])) for field `$field` of $AM" exception = (ex, catch_backtrace())
+        rethrow()
+      end
       oldval = try
         convertvalue(val, payload["oldval"])
       catch ex
